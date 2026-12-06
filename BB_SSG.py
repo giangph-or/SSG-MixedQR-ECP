@@ -474,6 +474,8 @@ class TimeLimitReached(Exception):
 
 
 # --- Gradient-based baseline (SciPy) ---
+# Plain call of the SciPy solver: no derivatives are supplied (SciPy approximates the gradient of the objective
+# and of the constraints by finite differences) and the default options are kept.
 class GD_SSG:
     def __init__(self):
         self.data = None
@@ -485,15 +487,6 @@ class GD_SSG:
         self.best_found_sol = None
         self.starts_done = 0
         self.pairs = None
-
-    def objective_and_gradient(self, x):
-        # df/dx_j = sum_t pi_t * q_jt * (delta_d_j - delta_a_j * (u^d_j(x_j) - theta_t))
-        exp_terms = np.exp(self.data.r_a - self.data.delta_a * x)
-        u_d = self.data.delta_d * x + self.data.l_d
-        q = exp_terms / (self.data.U0 + np.sum(exp_terms, axis=1))[:, None]
-        theta = q @ u_d
-        grad = self.data.pi @ (q * (self.data.delta_d - self.data.delta_a * (u_d - theta[:, None])))
-        return self.data.pi @ theta, grad
 
     def is_feasible(self, x, tol=1e-6):
         if np.any(self.data.A @ x > self.data.C + tol):
@@ -541,19 +534,20 @@ class GD_SSG:
         rng = np.random.default_rng(seed)
 
         bounds = [(0.0, 1.0)] * data.m
-        constraints = [{"type": "ineq", "fun": lambda x: data.C - data.A @ x, "jac": lambda x: -data.A}]
+
+        # One constraint per row: C[k] - sum_j A[k][j] * x_j >= 0
+        constraints = []
+        for k in range(data.k):
+            constraints.append({"type": "ineq", "fun": lambda x, k_idx=k: data.C[k_idx] - np.dot(data.A[k_idx], x)})
 
         if self.pairs is not None:
             # r[i][j] - x_i + x_j >= 0 for every ordered pair i != j
-            I, J, r_ij = self.pairs
-            jac_pair = np.zeros((len(I), data.m))
-            jac_pair[np.arange(len(I)), I] = -1.0
-            jac_pair[np.arange(len(I)), J] = 1.0
-            constraints.append({"type": "ineq", "fun": lambda x: r_ij - x[I] + x[J], "jac": lambda x: jac_pair})
+            I, J, _ = self.pairs
+            for i, j in zip(I.tolist(), J.tolist()):
+                constraints.append({"type": "ineq", "fun": lambda x, i_idx=i, j_idx=j: data.r[i_idx][j_idx] - x[i_idx] + x[j_idx]})
 
         def neg_objective(x):
-            obj, grad = self.objective_and_gradient(x)
-            return -obj, -grad
+            return -calculate_objective(data, x)
 
         # The time limit is checked after every iteration. On time out the last iterate is kept: it is feasible,
         # because all the constraints are linear and the starting points are feasible.
@@ -568,8 +562,8 @@ class GD_SSG:
             x0 = self.starting_point(rng, self.starts_done)
             last["x"] = x0
             try:
-                res = minimize(neg_objective, x0, jac=True, method=self.method, bounds=bounds,
-                               constraints=constraints, options={"maxiter": 1000}, callback=check_time)
+                res = minimize(neg_objective, x0, method=self.method, bounds=bounds,
+                               constraints=constraints, callback=check_time)
                 x_sol = res.x
             except TimeLimitReached:
                 x_sol = last["x"]
